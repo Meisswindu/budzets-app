@@ -9,7 +9,7 @@
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <title>Budžets</title>
-<!-- v14: jaunas kategorijas Darbs/Mūzika un Veselība (2026-11-12, gada backfill) -->
+<!-- v15: kļūdu labojumi — bezsaistes rinda, dublikātu ceļi indeksā, kešs, Citi brīdinājums, gym dublikāti (2026-12-21) -->
 <style>
   :root {
     font-family: Inter, system-ui, -apple-system, sans-serif;
@@ -49,14 +49,7 @@
   .tabs button { flex: 1; border: 0; background: transparent; padding: 9px; font-size: 15px;
     font-weight: 600; border-radius: 7px; cursor: pointer; font-family: inherit; color: #6d7889; }
   .tabs button.on { background: #1e2733; color: #e8ebf0; }
-  .stats { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; text-align: center; }
-  .stats .v { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .stats .l { font-size: 12px; color: #7d8797; margin-top: 2px; }
   .bar-row { margin: 10px 0; }
-  .bar-top { display: flex; justify-content: space-between; font-size: 14px; font-weight: 600; margin-bottom: 4px; }
-  .bar { height: 8px; background: #1e2733; border-radius: 999px; overflow: hidden; }
-  .bar > div { height: 100%; border-radius: 999px; transition: width .4s; }
-  .bar-top .over { color: #ef6a6a; }
   .tx { display: flex; justify-content: space-between; align-items: center; padding: 11px 0; border-bottom: 1px solid #1b2330; }
   .tx:last-child { border-bottom: 0; }
   .tx .d { font-size: 12px; color: #6d7889; }
@@ -76,6 +69,8 @@
   .refresh:hover { color: #e8ebf0; }
   .setup-note { font-size: 13px; color: #7d8797; line-height: 1.5; }
   .setup-note code { background: #1e2733; padding: 1px 5px; border-radius: 5px; font-size: 12px; color: #c6cdd9; }
+  .editbar { background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.35); color: #fcd9a0; border-radius: 10px; padding: 10px 12px; font-size: 13px; font-weight: 600; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+  .warnpill { background: rgba(245,158,11,.15); color: #fcd9a0; }
   details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #4f8cd9; margin-top: 8px; }
   </style>
 </head>
@@ -91,26 +86,26 @@ const KAT_COLOR = { "Pārtika":"#10b981", "Āra ēdiens":"#22c55e", "Dāvanas":"
 
 let cfg = JSON.parse(localStorage.getItem("budz_cfg") || "null");
 let txs = [];
-let limits = {};
 let form = { tips: "izdevums", kategorija: "", avots: "", apraksts: "", summa: "", piezime: "", datums: todayStr() };
 let diag = { files: 0, parsed: 0, err: null };
-let view = localStorage.getItem("budz_view") || "menesis";
-let selYear = null;
 let showPresetDel = false;
 let saving = false;
-let searchQ = "";
-let selKat = null;
+let queueBusy = false;
 
 function todayStr() { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0"); }
 function fmtDate(iso) { const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})$/); return m ? m[3] + "." + m[2] + "." + m[1] : String(iso || ""); }
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function clean(s) { return String(s ?? "").replace(/\[\[([^\]]+)\]\]/g, "$1").trim(); }
 function monthOf(d) { return (d || "").slice(0,7); }
+// fetch() network failures are TypeErrors ("Failed to fetch", "NetworkError…", Safari "Load failed")
+function isNetErr(e) { return !navigator.onLine || (e && e.name === "TypeError") || /Failed to fetch|NetworkError|Load failed|Offline/i.test(String(e && e.message)); }
+function needsFix(t) { return t.tips === "izdevums" && (t.kategorija === "Citi" || !t.kategorija); }
 
 // ---- GitHub API ----
 async function gh(path, opts = {}) {
   const r = await fetch(`https://api.github.com/repos/${cfg.owner}/${cfg.repo}/${path}${path.includes("?") ? "&" : "?"}ref=${encodeURIComponent(cfg.branch)}`, {
     ...opts,
+    cache: "no-store", // GitHub API allows 60s browser caching — gave stale index.json after edits
     headers: {
       "Authorization": "Bearer " + cfg.token,
       "Accept": "application/vnd.github+json",
@@ -124,14 +119,6 @@ async function gh(path, opts = {}) {
 }
 
 async function loadData(forceScan = false) {
-  const limRaw = await gh("contents/" + encodePath("Budžets/Limits.md")).catch(() => null);
-  limits = {};
-  if (limRaw && limRaw.content) {
-    b64ToUtf8(limRaw.content).split("\n").forEach(l => {
-      const m = l.match(/^([A-Za-zĀĒĢĪĶĻŅŠŪŽāēģīķļņšūž]+):\s*([\d.]+)\s*$/);
-      if (m) limits[m[1]] = parseFloat(m[2]);
-    });
-  }
   // FAST PATH: read the index file (1 request) instead of every .md file
   if (!forceScan) {
     const idx = await gh("contents/" + encodePath(cfg.dir + "/index.json")).catch(() => null);
@@ -143,7 +130,7 @@ async function loadData(forceScan = false) {
             .sort((a,b) => ((b.datumss+" ")+(b.laiks||"")).localeCompare((a.datumss+" ")+(a.laiks||"")));
           indexSha = idx.sha;
           diag = { files: data.txs.length, parsed: data.txs.length, err: null };
-          localStorage.setItem("budz_cache", JSON.stringify({ t: Date.now(), txs, limits }));
+          localStorage.setItem("budz_cache", JSON.stringify({ t: Date.now(), txs }));
           return;
         }
       } catch (e) { /* korrupts indekss — kritīsim uz pilnu skanu */ }
@@ -162,7 +149,7 @@ async function loadData(forceScan = false) {
     .map(r => r.status === "fulfilled" ? parseTx(r.value) : null).filter(Boolean)
     .sort((a,b) => ((b.datumss+" ")+(b.laiks||"")).localeCompare((a.datumss+" ")+(a.laiks||"")));
   diag = { files: list.length, parsed: txs.length, err: null };
-  localStorage.setItem("budz_cache", JSON.stringify({ t: Date.now(), txs, limits }));
+  localStorage.setItem("budz_cache", JSON.stringify({ t: Date.now(), txs }));
   indexSha = null;
   try { await writeIndex(); } catch (e) { /* indeksa rakstīšana neizdevās — app turpina strādāt */ }
 }
@@ -186,8 +173,10 @@ async function writeIndex() {
     } else throw e;
   }
 }
-function upsertIndexEntry(res, f, amount, name, path) {
+function upsertIndexEntry(res, f, amount, name, fallbackPath) {
   const sha = res && res.content && res.content.sha ? res.content.sha : null;
+  // pushOne may have saved as "… (1).md" on a name collision — always use the path GitHub actually wrote
+  const path = (res && res.content && res.content.path) || fallbackPath;
   txs = txs.filter(t => t.path !== path);
   txs.push({ datums: f.datums, laiks: f.laiks || laiksStr(), tips: f.tips, kategorija: f.tips === "izdevums" ? f.kategorija : "", avots: f.tips === "ienākums" ? clean(f.avots) : "", apraksts: f.tips === "izdevums" ? name : "", summa: amount, piezime: f.piezime.trim(), path, sha, datumss: f.datums });
   txs.sort((a,b) => ((b.datumss+" ")+(b.laiks||"")).localeCompare((a.datumss+" ")+(a.laiks||"")));
@@ -218,14 +207,20 @@ function setQueue(q) { localStorage.setItem("budz_queue", JSON.stringify(q)); }
 function queueLen() { return getQueue().length; }
 
 async function processQueue() {
+  if (queueBusy) return 0; // "online" event + 30s timer must not send the same items twice
   const q = getQueue();
   if (q.length === 0) return 0;
-  let ok = 0, rest = [];
-  for (const item of q) {
-    try { await pushOne(item.payload, item.path, item.base, item.tries || 0); ok++; }
-    catch (e) { if (e.message.includes("Failed to fetch") || e.message.includes("NetworkError")) { rest.push({ ...item, tries: (item.tries||0)+1 }); } else { rest.push({ ...item, tries: (item.tries||0)+1 }); } }
-  }
-  setQueue(rest);
+  queueBusy = true;
+  let ok = 0;
+  try {
+    const rest = [];
+    for (const item of q) {
+      const month = item.month || monthOf(item.path.split("/").pop());
+      try { await pushOne(item.payload, item.path, item.base, month); ok++; }
+      catch (e) { rest.push({ ...item, month, tries: (item.tries || 0) + 1 }); }
+    }
+    setQueue(rest);
+  } finally { queueBusy = false; }
   return ok;
 }
 
@@ -233,7 +228,7 @@ function buildTx() {
   const f = form;
   if (!f.summa) return { err: "Ievadi summu!" };
   const amount = parseFloat(f.summa.toString().replace(",", "."));
-  if (isNaN(amount)) return { err: "Ievadi summu!" };
+  if (isNaN(amount) || amount <= 0) return { err: "Summai jābūt lielākai par 0!" };
   if (f.tips === "izdevums") {
     if (!f.kategorija) return { err: "Izvēlies kategoriju!" };
     if (!f.apraksts.trim()) return { err: "Ievadi aprakstu!" };
@@ -280,9 +275,10 @@ async function saveTxInner() {
 
   let savedRes = null;
   const isOffline = async () => { try { savedRes = await pushOne(tx.fm, target(base + ".md"), base, month); return false; } catch (e) {
-    if (e.message.includes("Failed to fetch") || e.message.includes("NetworkError") || e.message.includes("Offline")) {
-      getQueue().push({ payload: tx.fm, path: target(base + ".md"), base });
-      setQueue(getQueue());
+    if (isNetErr(e)) {
+      const q = getQueue();
+      q.push({ payload: tx.fm, path: target(base + ".md"), base, month });
+      setQueue(q);
       return true;
     } throw e; } };
 
@@ -334,8 +330,6 @@ function startEdit(idx) {
   const t = txs[idx];
   form = { tips: t.tips, kategorija: t.kategorija || "", avots: t.avots || "", apraksts: t.apraksts || "",
     summa: String(t.summa), piezime: t.piezime || "", datums: t.datums, laiks: t.laiks || "", editPath: t.path, editSha: t.sha };
-  view = "menesis"; localStorage.setItem("budz_view", "menesis");
-  localStorage.setItem("budz_month", monthOf(t.datums));
   render(); scrollToForm();
 }
 
@@ -362,7 +356,7 @@ function applyPreset(i) {
   const p = getPresets()[i]; if (!p) return;
   form = { tips: p.tips, kategorija: p.kategorija || "", avots: p.avots || "", apraksts: p.apraksts || "",
     summa: p.summa || "", piezime: p.piezime || "", datums: todayStr(), editPath: null, editSha: null };
-  view = "menesis"; localStorage.setItem("budz_view", "menesis"); render(); scrollToForm();
+  render(); scrollToForm();
   const sum = document.getElementById("f_sum"); if (sum) sum.focus();
 }
 
@@ -384,15 +378,6 @@ function scrollToForm() { document.getElementById("form").scrollIntoView({ behav
 function render() {
   const app = document.getElementById("app");
   if (!cfg || !cfg.token) { renderSetup(app); return; }
-  const months = [...new Set(txs.map(t => monthOf(t.datums)))].sort().reverse();
-  const sel = localStorage.getItem("budz_month") || monthOf(todayStr());
-  const m = months.includes(sel) ? sel : (months[0] || monthOf(todayStr()));
-  const mTxs = txs.filter(t => monthOf(t.datums) === m);
-  const inc = mTxs.filter(t => t.tips === "ienākums").reduce((s,t) => s + t.summa, 0);
-  const exp = mTxs.filter(t => t.tips === "izdevums").reduce((s,t) => s + t.summa, 0);
-  const byKat = {};
-  mTxs.filter(t => t.tips === "izdevums").forEach(t => byKat[t.kategorija || "Citi"] = (byKat[t.kategorija || "Citi"] || 0) + t.summa);
-  const kats = [...new Set([...KAT.filter(k => limits[k] != null), ...Object.keys(byKat)])];
 
   app.innerHTML = `
   <header>
@@ -411,7 +396,7 @@ function render() {
       <button class="chip" data-act="preset" data-val="${i}" title="${p.tips === "izdevums" ? esc(p.kategorija) : esc(p.avots)} · ${esc(p.summa)} €">
         ${showPresetDel ? `<span data-act="delpreset" data-val="${i}" style="color:#dc2626;font-weight:700">✕</span> ` : ""}${p.tips === "izdevums" ? "−" : "+"} ${esc(p.label)} ${p.summa ? `<b>${esc(p.summa)}€</b>` : ""}</button>`).join("")}
     </div>` : ``}
-    ${form.editPath ? `<div style="background:#fef3c7;border-radius:10px;padding:10px 12px;font-size:13px;font-weight:600;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center">
+    ${form.editPath ? `<div class="editbar">
       <span>✏️ Rediģē: ${esc(form.apraksts || form.avots)}</span>
       <button class="btn small secondary" data-act="canceledit">Atcelt</button></div>` : ``}
     <label style="font-size:11px;color:#9ca3af">ĀTRO MAKSĀJUMU POGAS:</label>
@@ -433,19 +418,19 @@ function render() {
       <label style="font-size:11px;color:#9ca3af">Nesen lietoti šajā kategorijā — spied, lai ievietotu:</label>
       <div class="chips">${recentNames().map(n => `<button class="chip" data-act="name" data-val="${esc(n)}" style="font-size:11px">${esc(n)}</button>`).join("")}</div>` : ``}
       <label>Apraksts</label>
-      <input id="f_apr" value="${esc(form.apraksts)}" placeholder="piem. Lidl, degviela..." oninput="form.apraksts=this.value">
+      <input id="f_apr" value="${esc(form.apraksts)}" placeholder="piem. Lidl, degviela...">
     ` : `
       <label>Avots</label>
       <div class="chips">${AVOTI.map(a => `<button class="chip ${form.avots===a?"on":""}" data-act="avots" data-val="${a}">${a}</button>`).join("")}</div>
       <input type="hidden" id="f_apr" value="${esc(form.apraksts)}">
     `}
     <div class="row">
-      <div><label>Summa (€)</label><input id="f_sum" type="number" step="0.01" inputmode="decimal" value="${esc(form.summa)}" oninput="form.summa=this.value" placeholder="0.00"></div>
+      <div><label>Summa (€)</label><input id="f_sum" type="number" step="0.01" inputmode="decimal" value="${esc(form.summa)}" placeholder="0.00"></div>
       <div><label>Datums</label><input type="date" value="${esc(form.datums)}" data-act="datums"></div>
     </div>
     <label>Piezīme (nav obligāta)</label>
-    <input id="f_piez" value="${esc(form.piezime)}" placeholder="piem. dāvana tētim, kopā ar Annu..." oninput="form.piezime=this.value">
-    ${queueLen() > 0 ? `<div class="bar-row"><span class="pill" style="background:#fef3c7;color:#92400e">📴 Rindā bezsaistē: ${queueLen()} — nosūtīs automātiski</span></div>` : ``}
+    <input id="f_piez" value="${esc(form.piezime)}" placeholder="piem. dāvana tētim, kopā ar Annu...">
+    ${queueLen() > 0 ? `<div class="bar-row"><span class="pill warnpill">📴 Rindā bezsaistē: ${queueLen()} — nosūtīs automātiski</span></div>` : ``}
     <button class="btn" style="width:100%;margin-top:14px;padding:14px" data-act="save">${form.editPath ? "Saglabāt labojumu" : "Saglabāt"}</button>
     ${form.editPath ? `` : `<div class="row" style="margin-top:8px">
       <button class="btn small secondary" data-act="savepreset">💾 Veidne no šī ieraksta</button>
@@ -453,11 +438,11 @@ function render() {
   </div>
 
   <div class="card">
-    <div style="font-weight:700;margin-bottom:4px">Pēdējie ieraksti ${txs.some(t => t.tips === "izdevums" && (t.kategorija === "Cits" || !t.kategorija)) ? `<span class="pill" style="background:#fef3c7;color:#92400e">⚠️ kas jālabo</span>` : ""}</div>
+    <div style="font-weight:700;margin-bottom:4px">Pēdējie ieraksti ${txs.slice(0, 15).some(needsFix) ? `<span class="pill warnpill">⚠️ kas jālabo</span>` : ""}</div>
     ${txs.length === 0 ? `<div class="empty">Nav ierakstu</div>` : txs.slice(0, 15).map(t => `
       <div class="tx">
-        <div><div class="n">${esc(t.apraksts || t.avots)}${t.tips === "izdevums" && (t.kategorija === "Cits" || !t.kategorija) ? ` <span class="pill" style="background:#fef3c7;color:#92400e">⚠️ Cits</span>` : ""}</div>
-        <div class="d">${fmtDate(t.datums)}${t.laiks ? ` <span style="font-size:10px;opacity:.8">${esc(t.laiks)}</span>` : ""} ${t.kategorija && t.kategorija !== "Cits" ? "· " + esc(t.kategorija) : ""}${t.piezime ? ` · 💬 ${esc(t.piezime)}` : ""}</div></div>
+        <div><div class="n">${esc(t.apraksts || t.avots)}${needsFix(t) ? ` <span class="pill warnpill">⚠️ ${t.kategorija ? "Citi" : "bez kategorijas"}</span>` : ""}</div>
+        <div class="d">${fmtDate(t.datums)}${t.laiks ? ` <span style="font-size:10px;opacity:.8">${esc(t.laiks)}</span>` : ""} ${t.kategorija && t.kategorija !== "Citi" ? "· " + esc(t.kategorija) : ""}${t.piezime ? ` · 💬 ${esc(t.piezime)}` : ""}</div></div>
         <div style="display:flex;align-items:center;gap:6px">
           <div class="a ${t.tips==="ienākums"?"inc":"exp"}">${t.tips==="ienākums"?"+":"−"}${t.summa.toFixed(2)}</div>
           <button class="refresh" title="Labot" data-act="edit" data-val="${txs.indexOf(t)}" style="font-size:17px;padding:8px">✏️</button>
@@ -506,11 +491,11 @@ async function doSetup() {
   app.innerHTML = `<p class="empty">⏳ Notiek sinhronizācija ar GitHub...</p>`;
   try {
     const cached = JSON.parse(localStorage.getItem("budz_cache") || "null");
-    if (cached) { txs = cached.txs || []; limits = cached.limits || {}; }
+    if (cached) { txs = cached.txs || []; }
     render();
     await loadData(); render();
   } catch (e) {
-    const offline = e.message.includes("Failed to fetch") || e.message.includes("NetworkError");
+    const offline = isNetErr(e);
     showMsg(offline
       ? "⚠️ Neizdevās sasniegt GitHub — ja redzi šo priekšskatījumā (canvas), tas ir normāli: tas bloķē internetu. Lejupielādē HTML failu un atver to pārlūkā."
       : "Neizdevās pieslēgties: " + e.message, "err");
@@ -534,29 +519,14 @@ document.addEventListener("click", (e) => {
   if (!el) return;
   const act = el.dataset.act, val = el.dataset.val;
   if (act === "tips") { form.tips = val; form.kategorija = ""; form.avots = ""; render(); }
-  else if (act === "view") { view = val; localStorage.setItem("budz_view", val); render(); }
-  else if (act === "openmonth") { view = "menesis"; localStorage.setItem("budz_view", "menesis"); localStorage.setItem("budz_month", val); render(); scrollToForm(); document.getElementById("monthsel")?.scrollIntoView({ behavior: "smooth" }); window.scrollTo({ top: 0 }); }
-  else if (act === "katfilter") {
-    const want = (selKat === val) ? null : val;
-    selKat = want;
-    const rectBefore = el.getBoundingClientRect();
-    const y = window.scrollY;
-    render();
-    if (want) {
-      const bar = document.querySelector(`[data-act="katfilter"][data-val="${CSS.escape(want)}"]`);
-      if (bar) {
-        bar.scrollIntoView({ block: "start" });
-        window.scrollBy(0, -8);
-      }
-    } else {
-      window.scrollTo(0, y + rectBefore.top - 100);
-    }
-  }
   else if (act === "kat") { form.kategorija = val; render(); }
   else if (act === "name") { form.apraksts = val; render(); const apr = document.getElementById("f_apr"); if (apr) apr.focus(); }
   else if (act === "avots") { form.avots = val; render(); }
   else if (act === "quick") {
     if (val === "gym") {
+      const thisMonth = monthOf(todayStr());
+      const already = txs.some(t => t.tips === "izdevums" && t.kategorija === "Abonementi" && /gym/i.test(t.apraksts || "") && monthOf(t.datums) === thisMonth);
+      if (already && !confirm("GymLatvia šomēnes jau ir pierakstīts. Pievienot vēlreiz?")) return;
       form = { tips: "izdevums", kategorija: "Abonementi", avots: "", apraksts: "GymLatvia ikmēneša", summa: "19", piezime: "", datums: todayStr().slice(0,8) + "01", editPath: null, editSha: null };
       saveTx(); // one tap: fills, saves, done
     } else if (val === "ire") {
@@ -584,25 +554,22 @@ document.addEventListener("click", (e) => {
   else if (act === "refresh") refresh();
   else if (act === "fullrefresh") refresh(true);
   else if (act === "settings") { cfg.token = null; render(); }
-  else if (act === "goplus") { if (view !== "menesis") { view = "menesis"; localStorage.setItem("budz_view", "menesis"); render(); } scrollToForm(); }
+  else if (act === "goplus") scrollToForm();
 });
 document.addEventListener("change", (e) => {
   const el = e.target.closest("[data-act]");
   if (!el) return;
-  if (el.dataset.act === "month") { localStorage.setItem("budz_month", el.value); render(); }
-  if (el.dataset.act === "year") { selYear = el.value; render(); }
   if (el.dataset.act === "datums") { form.datums = el.value; }
 });
 document.addEventListener("input", (e) => {
   if (e.target.id === "f_apr") form.apraksts = e.target.value;
   if (e.target.id === "f_sum") form.summa = e.target.value;
   if (e.target.id === "f_piez") form.piezime = e.target.value;
-  if (e.target.id === "searchbox") { const v = e.target.value; const pos = e.target.selectionStart; searchQ = v; render(); const sb = document.getElementById("searchbox"); if (sb) { sb.focus(); sb.setSelectionRange(pos, pos); } }
 });
 
 if (cfg && cfg.token) {
   const cached = JSON.parse(localStorage.getItem("budz_cache") || "null");
-  if (cached) { txs = cached.txs || []; limits = cached.limits || {}; }
+  if (cached) { txs = cached.txs || []; }
   render();
   loadData().then(render).catch(e => { diag.err = e.message; showMsg("Sinhr. kļūda: " + e.message, "err"); render(); });
   // offline queue: retry when back online, and periodically
